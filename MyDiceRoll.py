@@ -1,115 +1,229 @@
-# coding: utf-8
-
 """MyDiceRoll
 
 ダイスロールをします。
 
 """
 
-import tkinter as Tk
-import random, sys
+import random
+import re
+import sys
+import tkinter as tk
+import unicodedata
 
-class GreenDiceRoll(Tk.Frame):
-    def __init__(self, master = None):
-        Tk.Frame.__init__(self, master)
+PLACEHOLDER = '--- 入力欄 ---'
+COPY = '結果をコピーするヴォタン'
+# コピーしたあと「コピーしたヴォタン!」にしておく時間 (ミリ秒)
+COPIED_MS = 1500
+HOW_TO = (
+    "'+'記号は書かず\n'2d3-1d2+5'であれば\n'2d3 -1d2 5'というように書いてね。\n書いたらエンター。\n"
+)
+MAX_DICE = 1000
+# これより多く振ったら、出目ではなく合計を出す
+MAX_SHOWN_DICE = 10
+# 大きすぎる数で固まったり Python のエラーが出たりしないように、数は 6 桁まで
+DICE = re.compile(r'([+-]?)(\d{0,6})d(\d{1,6})', re.ASCII)
+INTEGER = re.compile(r'[+-]?\d{1,6}', re.ASCII)
+SIGN_AND_SPACES = re.compile(r'(?<!\S)([+-])\s+(?=\S)')
+# 日本語入力で打ちがちなマイナス (長音記号 ー と U+2212 のマイナス記号)
+MINUS = str.maketrans('\u30fc\u2212', '--')
+
+
+def normalize(text):
+    """全角を半角に、大文字を小文字にして、スペースをひとつずつにする。"""
+    text = unicodedata.normalize('NFKC', text).translate(MINUS).lower()
+    # '2d3 - 1d2' のように記号の後ろにスペースがあったら、次の項目にくっつける
+    text = SIGN_AND_SPACES.sub(r'\1', text)
+    return ' '.join(text.split())
+
+
+def roll(text, rng=random):
+    """'2d3 -1d2 5' のような入力のダイスを振って、合計と [(項目, 出目のリスト), ...] を返す。
+
+    読めない入力は ValueError。
+    """
+    items = normalize(text).split()
+    if not items:
+        raise ValueError('何か書いてね')
+    total = 0
+    dice_count = 0
+    rolls = []
+    for item in items:
+        if INTEGER.fullmatch(item):
+            total += int(item)
+            continue
+        dice = DICE.fullmatch(item)
+        if not dice:
+            raise ValueError(f"'{item}' は読めないよ")
+        sign, count, sides = dice[1], int(dice[2] or 1), int(dice[3])
+        if count < 1 or sides < 1:
+            raise ValueError(f"'{item}': ダイスは 1 個以上、1 面以上にしてね")
+        dice_count += count
+        if dice_count > MAX_DICE:
+            raise ValueError(f'ダイスは全部で {MAX_DICE} 個までにしてね')
+        values = [rng.randint(1, sides) for _ in range(count)]
+        rolls.append((item, values))
+        total += -sum(values) if sign == '-' else sum(values)
+    return total, rolls
+
+
+def sound(dice_count):
+    """振ったダイスの数に合わせた音。"""
+    if dice_count >= MAX_DICE:
+        return '(ﾄﾞｼｬｰｰｰ…)'
+    if dice_count >= 100:
+        return '(ｼﾞｬﾗｼﾞｬﾗｼﾞｬﾗ…)'
+    return '(ｺﾛｺﾛﾘﾝ…)'
+
+
+def result_line(text, rng=random):
+    """結果表示欄に出す文。2 行目に出目を出す。
+
+    読めない入力は ValueError。
+    """
+    total, rolls = roll(text, rng)
+    dice_count = sum(len(values) for _, values in rolls)
+    line = f'{sound(dice_count)} {normalize(text)}: {total}'
+    # ダイスが 1 個だけのときや、合計しか出さない項目ひとつだけのときは、合計と同じなので出さない
+    if dice_count < 2 or (len(rolls) == 1 and dice_count > MAX_SHOWN_DICE):
+        return line
+    return f'{line}\n({" / ".join(breakdown(item, values) for item, values in rolls)})'
+
+
+def breakdown(item, values):
+    """'2d6: 3, 3 ｿﾞﾛ目!' のような、ひとつの項目の出目。多すぎるときは合計。"""
+    if len(values) > MAX_SHOWN_DICE:
+        return f'{item}: {sum(values)}'
+    zorome = ' ｿﾞﾛ目!' if len(values) > 1 and len(set(values)) == 1 else ''
+    return f'{item}: {", ".join(map(str, values))}{zorome}'
+
+
+class GreenDiceRoll(tk.Frame):
+    def __init__(self, master, rng=random):
+        super().__init__(master)
+        self.rng = rng
+        self.last_result = ''
+        # 振れた入力と、↑ / ↓ でいまどこを見ているか
+        self.history = []
+        self.history_index = 0
+        # ↑ で履歴を見る前に書きかけていた入力
+        self.draft = ''
+        # 「コピーしたヴォタン!」を元に戻す予定 (after の ID)
+        self.copied_after = None
         self.master.geometry('350x330')
         self.master.title('Green Dice Roll')
+        self.pack()
 
-        z = Tk.StringVar()
-        z.set(u'--- 入力欄 ---')
-        y = u'--- 結果表示欄 ---'
-        u = Tk.StringVar()
+        main_frame = tk.Frame(self, relief='groove', borderwidth=2)
+        main_frame.pack()
 
-        def if_minus(a):
-            if a.find('-') > (- 1) and a.find('d') > (- 1): return 1
-            else: return 0
-        def if_integer(a):
-            if a.find('d') == (- 1): return 1
-            else: return 0
-        def dice_roll(a, b, e = 0): # aDb の結果を出す
-            d = 0
-            for i in range(a):
-                c = random.randint(1, b)
-                d += c
-            return d + e
-        def calculate(event):
-            x = z.get()
-            # D を小文字にする
-            x = x.lower()
-            # 要素の個数を求める
-            number = len(x.split(' '))
-            # 要素ひとつずつ変数を設定する
-            a = b = c = d = e = f = g = h = i = j = 0
-            x_list = [a, b, c, d, e, f, g, h, i, j]
-            for foo in range(number):
-                x_list[foo] = x.split(' ')[foo]
-            # 「マイナスかつ D 要素」の位置を探す
-            m1 = m2 = m3 = m4 = m5 = m6 = m7 = m8 = m9 = m10 = 0
-            m_list = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]
-            for foo in range(number):
-                m_list[foo] = if_minus(x_list[foo]) # マイナスで D の要素のリスト番号が1になる
-            # 「ただの整数」の位置を探す
-            i1 = i2 = i3 = i4 = i5 = i6 = i7 = i8 = i9 = i10 = 0
-            i_list = [i1, i2, i3, i4, i5, i6, i7, i8, i9, i10]
-            for foo in range(number):
-                i_list[foo] = if_integer(x_list[foo])
-            # d の計算する
-            r1 = r2 = r3 = r4 = r5 = r6 = r7 = r8 = r9 = r10 = 0
-            r_list = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]
-            for foo in range(number):
-                if m_list[foo] == i_list[foo] == 0:
-                    r_list[foo] = dice_roll(int(x_list[foo].split('d')[0]), int(x_list[foo].split('d')[1]))
-            for foo in range(number):
-                if m_list[foo] == 1:
-                    x_list[foo] = x_list[foo].replace('-', '')
-                    r_list[foo] = dice_roll(int(x_list[foo].split('d')[0]), int(x_list[foo].split('d')[1]))
-                    r_list[foo] = r_list[foo] * - 1
-            for foo in range(number):
-                if i_list[foo] == 1:
-                    r_list[foo] = int(x_list[foo])
-            # 全部を足した結果を出す
-            result = sum(r_list)
-            y = (u'(ｺﾛｺﾛﾘﾝ…) %s: %d' % (x, result))
-            r_area.delete('1.0', Tk.END)
-            r_area.insert('end', y)
-            u.set(y)
-        def result_copy(): # クリップボードにコピー
-            def get_clipboard():
-                return Tk.Text().clipboard_get()
-            def put_clipboard(a):
-                Tk.Text().clipboard_clear()
-                Tk.Text().clipboard_append(a)
-            y = '>> ' + u.get()
-            put_clipboard(y)
-            assert y == get_clipboard()
+        label_frame = tk.LabelFrame(main_frame, text='せつめい')
+        label_frame.pack()
 
-        mainFrame = Tk.Frame(self, relief = 'groove', borderwidth = 2)
-        mainFrame.pack()
+        tk.Label(label_frame, justify=tk.LEFT, text=HOW_TO).pack()
 
-        labelFrame = Tk.LabelFrame(mainFrame, text = 'せつめい')
-        labelFrame.pack()
+        self.entry = tk.Entry(main_frame, width=30)
+        self.entry.insert(0, PLACEHOLDER)
+        self.entry.pack()
+        self.entry.bind('<Return>', self.calculate)
+        self.entry.bind('<KP_Enter>', self.calculate)
+        self.entry.bind('<FocusIn>', self.clear_placeholder)
+        self.entry.bind('<Up>', lambda event: self.recall(-1))
+        self.entry.bind('<Down>', lambda event: self.recall(1))
+        self.entry.bind('<Escape>', self.clear_input)
 
-        label = Tk.Label(labelFrame, justify = Tk.LEFT, text = u'\'+\'記号は書かず\n\'2d3-1d2+5\'であれば\n\'2d3 -1d2 5\'というように書いてね。\n書いたらエンター。\n')
-        label.pack()
+        tk.Label(main_frame, text='').pack()
 
-        entry = Tk.Entry(mainFrame, textvariable = z, width = 30)
-        entry.pack()
-        entry.bind('<Return>', calculate)
+        result_frame = tk.Frame(main_frame)
+        result_frame.pack()
+        self.result_area = tk.Text(result_frame, bg='#f5deb3', height=3, width=25)
+        self.result_area.insert('end', '--- 結果表示欄 ---')
+        self.result_area.configure(state='disabled')
+        self.result_area.pack(side=tk.LEFT)
+        # 結果が長くて収まらないときに、続きがあるとわかるように
+        self.scrollbar = tk.Scrollbar(result_frame, command=self.result_area.yview)
+        self.scrollbar.pack(side=tk.LEFT, fill=tk.Y)
+        self.result_area.configure(yscrollcommand=self.scrollbar.set)
 
-        label2 = Tk.Label(mainFrame, text = '')
-        label2.pack()
+        self.copy_button = tk.Button(main_frame, text=COPY, command=self.copy_result, height=2)
+        self.copy_button.pack()
 
-        r_area = Tk.Text(mainFrame, bg = '#f5deb3', height = 3, width = 25)
-        r_area.insert('end', y)
-        r_area.pack()
+        self.close_button = tk.Button(
+            main_frame, text='　　　閉じるヴォタン　　　', command=self.master.destroy, height=2
+        )
+        self.close_button.pack()
 
-        copy = Tk.Button(mainFrame, text = u'結果をコピーするヴォタン', command = result_copy, height = 2)
-        copy.pack()
+    def clear_placeholder(self, event=None):
+        if self.entry.get() == PLACEHOLDER:
+            self.entry.delete(0, tk.END)
 
-        button = Tk.Button(mainFrame, text = u'　　　閉じるヴォタン　　　', command = sys.exit, height = 2)
-        button.pack()
+    def calculate(self, event=None):
+        self.reset_copy_button()
+        text = self.entry.get()
+        try:
+            self.last_result = result_line(text, self.rng)
+            shown = self.last_result
+            if self.history[-1:] != [text]:
+                self.history.append(text)
+            self.history_index = len(self.history)
+        except ValueError as error:
+            self.last_result = ''
+            shown = str(error)
+        self.result_area.configure(state='normal')
+        self.result_area.delete('1.0', tk.END)
+        self.result_area.insert('end', shown)
+        self.result_area.configure(state='disabled')
+        # そのまま打てば書き直せて、エンターだけならもう一回振れるように
+        self.entry.select_range(0, tk.END)
+
+    def clear_input(self, event=None):
+        self.entry.delete(0, tk.END)
+        self.history_index = len(self.history)
+
+    def recall(self, step):
+        index = self.history_index + step
+        if not 0 <= index <= len(self.history):
+            return
+        if self.history_index == len(self.history):
+            self.draft = self.entry.get()
+        self.history_index = index
+        self.entry.delete(0, tk.END)
+        self.entry.insert(0, [*self.history, self.draft][index])
+
+    def copy_result(self):
+        if self.last_result:
+            self.clipboard_clear()
+            self.clipboard_append('>> ' + self.last_result)
+            self.reset_copy_button()
+            self.copy_button.configure(text='コピーしたヴォタン!')
+            self.copied_after = self.after(COPIED_MS, self.reset_copy_button)
+
+    def reset_copy_button(self):
+        if self.copied_after:
+            self.after_cancel(self.copied_after)
+            self.copied_after = None
+        self.copy_button.configure(text=COPY)
+
+
+def main(args):
+    """引数があれば画面を出さずに振る (--seed N が先頭なら毎回同じ結果)。なければ画面を出す。"""
+    if args:
+        try:
+            rng = random
+            if args[0] == '--seed':
+                if not args[1:2] or not INTEGER.fullmatch(args[1]):
+                    raise ValueError('--seed のあとには数を書いてね')
+                # ダイスなので暗号用の乱数でなくていい (同じ結果を出したいので、むしろ普通の乱数)
+                rng, args = random.Random(int(args[1])), args[2:]  # noqa: S311
+            print(result_line(' '.join(args), rng))
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    root = tk.Tk()
+    GreenDiceRoll(root)
+    root.mainloop()
+    return 0
+
 
 if __name__ == '__main__':
-    gdr = GreenDiceRoll()
-    gdr.pack()
-    gdr.mainloop()
+    sys.exit(main(sys.argv[1:]))
